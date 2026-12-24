@@ -1,856 +1,790 @@
 from __future__ import annotations
 
 import json
+import math
 import queue
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
 
-from .board import Position, format_position
-from .constants import BLACK, BOARD_SIZE, COLOR_NAMES, EMPTY, WHITE
+from .board import Board, Position, format_position
+from .constants import BLACK, BOARD_SIZE, COLOR_NAMES, EMPTY, WHITE, WIN_LENGTH
 from .game import Game, GameStatus
 from .logging_utils import save_game
+from .pixel_art import Artwork, LakeLights
 from .players import HeuristicPlayer, HumanPlayer
+from .rules import DIRECTIONS
 from .theme import Theme
 
-
-def draw_paw(canvas: tk.Canvas, x: int, y: int, color: str, scale: float = 1) -> None:
-    pad = 9 * scale
-    canvas.create_oval(x - pad, y - pad / 2, x + pad, y + pad, fill=color, outline="")
-    for dx, dy in ((-10, -10), (-3, -15), (5, -15), (12, -9)):
-        radius = 4 * scale
-        canvas.create_oval(
-            x + dx * scale - radius,
-            y + dy * scale - radius,
-            x + dx * scale + radius,
-            y + dy * scale + radius,
-            fill=color,
-            outline="",
-        )
+WIDTH, HEIGHT = 1008, 672
+FONT = "Microsoft YaHei UI"
+INK, CREAM, GOLD, MINT = "#201d39", "#fff2c8", "#ffbd64", "#88e0c2"
 
 
-class SoftButton(tk.Canvas):
-    def __init__(self, parent, text: str, command, theme: Theme, width: int = 250):
+def box(canvas, x, y, w, h, color, **options):
+    """阶梯切角与场景像素对齐。"""
+    return canvas.create_polygon(
+        x + 6,
+        y,
+        x + w - 6,
+        y,
+        x + w - 6,
+        y + 3,
+        x + w - 3,
+        y + 3,
+        x + w - 3,
+        y + 6,
+        x + w,
+        y + 6,
+        x + w,
+        y + h - 6,
+        x + w - 3,
+        y + h - 6,
+        x + w - 3,
+        y + h - 3,
+        x + w - 6,
+        y + h - 3,
+        x + w - 6,
+        y + h,
+        x + 6,
+        y + h,
+        x + 6,
+        y + h - 3,
+        x + 3,
+        y + h - 3,
+        x + 3,
+        y + h - 6,
+        x,
+        y + h - 6,
+        x,
+        y + 6,
+        x + 3,
+        y + 6,
+        x + 3,
+        y + 3,
+        x + 6,
+        y + 3,
+        fill=color,
+        **options,
+    )
+
+
+class Button(tk.Canvas):
+    def __init__(self, parent, text, command, images, primary=False):
+        self.images = images
+        width, height = images[0].width(), images[0].height()
         super().__init__(
             parent,
             width=width,
-            height=58,
-            bg=parent.cget("bg"),
+            height=height,
+            bg=parent["bg"],
             highlightthickness=0,
             cursor="hand2",
+            takefocus=True,
         )
-        self.command = command
-        self.theme = theme
-        self.width = width
-        self.text = text
-        self.draw(False)
-        self.bind("<Enter>", lambda _: self.draw(True))
-        self.bind("<Leave>", lambda _: self.draw(False))
-        self.bind("<Button-1>", lambda _: self.draw(True, pressed=True))
-        self.bind("<ButtonRelease-1>", self.activate)
+        self.command, self.text = command, text
+        self.w, self.h = width, height
+        self.primary, self.enabled = primary, True
+        self.hover = self.pressed = False
+        for event, active in (("Enter", True), ("Leave", False)):
+            self.bind("<" + event + ">", lambda e, active=active: self.highlight(active))
+        self.bind("<ButtonPress-1>", self.press)
+        self.bind("<ButtonRelease-1>", self.release)
+        self.bind("<FocusIn>", lambda e: self.paint())
+        self.bind("<FocusOut>", lambda e: self.paint())
+        for key in ("<Return>", "<space>"):
+            self.bind(key, lambda e: self.invoke())
+        self.paint()
 
-    def rounded_box(self, x1, y1, x2, y2, radius, **options) -> None:
-        points = (
-            x1 + radius,
-            y1,
-            x2 - radius,
-            y1,
-            x2,
-            y1,
-            x2,
-            y2 - radius,
-            x2,
-            y2,
-            x2 - radius,
-            y2,
-            x1 + radius,
-            y2,
-            x1,
-            y2,
-            x1,
-            y1 + radius,
-            x1,
-            y1,
-        )
-        self.create_polygon(points, smooth=True, splinesteps=24, **options)
+    def highlight(self, active):
+        self.hover = active
+        self.pressed = False
+        self.paint()
 
-    def draw(self, hovered: bool, pressed: bool = False) -> None:
-        self.delete("all")
-        offset = 5 if not pressed else 2
-        self.rounded_box(
-            7,
-            7 + offset,
-            self.width - 3,
-            51 + offset,
-            15,
-            fill=self.theme.shadow_color,
-        )
-        color = self.theme.secondary_color if hovered else self.theme.accent_color
-        self.rounded_box(3, 3, self.width - 7, 47, 15, fill=color)
-        self.create_text(
-            self.width / 2 - 5,
-            25,
-            text=self.text,
-            fill="white",
-            font=("Microsoft YaHei UI", 12, "bold"),
-        )
-        draw_paw(self, self.width - 27, 28, "#fff7f2", 0.45)
+    def press(self, event):
+        if self.enabled:
+            self.focus_set()
+            self.pressed = True
+            self.paint()
 
-    def activate(self, event) -> None:
-        self.draw(True)
-        if 0 <= event.x <= self.width and 0 <= event.y <= 58:
+    def release(self, event):
+        inside = 0 <= event.x < self.w and 0 <= event.y < self.h
+        self.pressed = False
+        self.paint()
+        if inside:
+            self.invoke()
+
+    def invoke(self):
+        if self.enabled:
             self.command()
+
+    def set_state(self, enabled, text=None):
+        if enabled != self.enabled or (text is not None and text != self.text):
+            self.text = text or self.text
+            self.enabled = enabled
+            self.configure(cursor="hand2" if enabled else "arrow", takefocus=enabled)
+            self.paint()
+
+    def paint(self):
+        self.delete("all")
+        hot = self.enabled and (self.hover or self.focus_get() == self)
+        lit = self.enabled and (self.primary or hot)
+        y = 2 if self.pressed else (-2 if hot else 0)
+        fg = (INK if lit else CREAM) if self.enabled else "#9892ba"
+        self.create_image(self.w // 2, self.h // 2 + y, image=self.images[lit])
+        self.create_text(
+            self.w // 2 - (0 if self.primary else 4),
+            self.h // 2 - 2 + y,
+            text=self.text,
+            fill=fg,
+            font=(FONT, -18 if self.primary else -15, "bold"),
+        )
 
 
 class SixStonesApp:
     def __init__(self, root: tk.Tk, theme: Theme, theme_dir: Path):
-        self.root = root
-        self.theme = theme
-        self.theme_dir = theme_dir
-        self.current: tk.Widget | None = None
+        self.root, self.theme = root, theme
         self.preferences_path = Path.home() / ".six_stones" / "preferences.json"
-
-        root.title("六子棋")
-        root.configure(bg=theme.background_color)
+        self.current = None
+        root.title("六子棋  ·  湖畔棋社")
         root.resizable(False, False)
+        root.configure(bg=INK)
+        self.art = Artwork(root, theme_dir, theme)
+        if BLACK in self.art.pieces:
+            root.iconphoto(True, self.art.pieces[BLACK])
         self.show_main_menu()
 
-    def show(self, widget: tk.Widget) -> None:
+    def show(self, widget):
         if self.current is not None:
             self.current.destroy()
         self.current = widget
-        widget.pack(fill="both", expand=True)
+        widget.pack()
 
-    def menu_frame(self, title: str, subtitle: str) -> tk.Frame:
-        frame = tk.Frame(
-            self.root, bg=self.theme.background_color, width=900, height=650
+    def show_main_menu(self):
+        scene = tk.Canvas(self.root, width=WIDTH, height=HEIGHT, bg=INK, highlightthickness=0)
+        self.show(scene)
+        self.scene = scene
+        self.backdrop = self.art.sunset.copy()
+        scene.create_image(0, 0, image=self.backdrop, anchor="nw")
+        self.lights = LakeLights(scene, self.art.spark)
+        self.modes = False
+        self.revealed = WIDTH
+        self.menu(False)
+        self.started = time.monotonic()
+        self.animate()
+
+    def menu(self, modes):
+        scene = self.scene
+        scene.delete("menu")
+        if modes != self.modes:
+            self.modes = modes
+            self.revealed = 0
+            self.transition_start = time.monotonic()
+        self.index = 0
+        items = (
+            [("人机挑战", self.challenge), ("双人同屏", self.friends), ("返回", self.show_home)]
+            if modes
+            else [
+                ("开始游玩", self.enter_play_menu),
+                ("游玩规则", self.show_rules_notice),
+                ("退出游戏", self.root.destroy),
+            ]
         )
-        frame.pack_propagate(False)
-        mascot = tk.Canvas(
-            frame,
-            width=420,
-            height=118,
-            bg=self.theme.background_color,
-            highlightthickness=0,
+        self.actions = items
+        self.pointer_y = 332
+        scene.create_image(188, 157, image=self.art.title, tags="menu")
+        scene.create_text(
+            188,
+            245,
+            text="选 择 对 手" if modes else "C O N N E C T    S I X",
+            font=(FONT, -17, "bold"),
+            fill=CREAM,
+            tags="menu",
         )
-        mascot.pack(pady=(62, 0))
-        mascot.create_polygon(108, 46, 128, 14, 145, 51, fill=self.theme.panel_color, outline=self.theme.accent_color, width=3)
-        mascot.create_polygon(275, 51, 292, 14, 312, 46, fill=self.theme.panel_color, outline=self.theme.accent_color, width=3)
-        mascot.create_text(210, 64, text=title, font=("Microsoft YaHei UI", 30, "bold"), fill=self.theme.text_color)
-        draw_paw(mascot, 74, 68, self.theme.accent_color, 0.7)
-        draw_paw(mascot, 346, 68, self.theme.secondary_color, 0.7)
-        tk.Label(
-            frame,
-            text=subtitle,
-            font=("Microsoft YaHei UI", 12),
-            fg=self.theme.text_color,
-            bg=self.theme.background_color,
-        ).pack(pady=(0, 28))
-        return frame
+        for x in (75, 301):
+            scene.create_image(x, 245, image=self.art.spark, tags="menu")
+        for i, (title, _) in enumerate(items):
+            y = 306 + i * 65
+            tag = f"item{i}"
+            tags = ("menu", tag)
+            scene.create_image(188, y + 27, image=self.art.buttons[0], tags=(*tags, f"face{i}"))
+            scene.create_text(
+                188,
+                y + 25,
+                text=title,
+                font=(FONT, -21, "bold"),
+                fill=CREAM,
+                tags=(*tags, f"label{i}"),
+            )
+            scene.tag_bind(tag, "<Enter>", lambda e, i=i: self.select(i))
+            scene.tag_bind(tag, "<Leave>", lambda e: scene.configure(cursor=""))
+            scene.tag_bind(tag, "<ButtonRelease-1>", lambda e, i=i: self.activate(i))
+        scene.create_image(
+            29, 332, image=self.art.spark, state="disabled", tags=("menu", "pointer")
+        )
+        if modes:
+            scene.create_text(
+                188,
+                534,
+                text="随机执色    ·    每方 10 分钟",
+                font=(FONT, -15, "bold"),
+                fill=CREAM,
+                tags="menu",
+            )
+        scene.bind("<Up>", lambda e: self.select((self.index - 1) % 3, False))
+        scene.bind("<Down>", lambda e: self.select((self.index + 1) % 3, False))
+        scene.bind("<Return>", lambda e: self.activate(self.index))
+        scene.bind("<space>", lambda e: self.activate(self.index))
+        scene.bind("<Escape>", lambda e: self.show_home() if modes else None)
+        scene.focus_set()
+        self.select(0, False)
+        self.entered = time.monotonic()
 
-    def menu_button(self, parent: tk.Widget, text: str, command) -> SoftButton:
-        button = SoftButton(parent, text, command, self.theme)
-        button.pack(pady=7)
-        return button
+    def select(self, index, mouse=True):
+        self.index = index
+        if mouse:
+            self.scene.configure(cursor="hand2")
+        for i in range(3):
+            self.scene.itemconfigure(f"face{i}", image=self.art.buttons[index == i])
+            self.scene.itemconfigure(f"label{i}", fill=INK if index == i else CREAM)
 
-    def show_main_menu(self) -> None:
-        frame = self.menu_frame("六子棋", "和朋友或电脑来一局吧")
-        self.menu_button(frame, "开始游玩", self.enter_play_menu)
-        self.menu_button(frame, "退出游戏", self.root.destroy)
-        self.show(frame)
+    def activate(self, index):
+        self.actions[index][1]()
 
-    def enter_play_menu(self) -> None:
-        if self.rules_notice_disabled():
-            self.show_play_menu()
-            return
-        self.show_rules_notice()
+    def animate(self):
+        """只更新本帧新揭开的场景条带，输入和动画共用 Tk 事件循环。"""
+        scene = self.scene
+        now = time.monotonic()
+        age = now - self.entered
+        t = now - self.started
+        if self.revealed < WIDTH:
+            source = self.art.night if self.modes else self.art.sunset
+            edge = round(WIDTH * (1 - max(0, 1 - (now - self.transition_start) / 0.45) ** 2))
+            # 由右向左扫过湖面。切换途中返回时从当前画面继续。
+            if edge > self.revealed:
+                x = WIDTH - edge
+                scene.tk.call(
+                    str(self.backdrop),
+                    "copy",
+                    str(source),
+                    "-from",
+                    x,
+                    0,
+                    WIDTH - self.revealed,
+                    HEIGHT,
+                    "-to",
+                    x,
+                    0,
+                )
+                self.revealed = edge
+        self.lights.animate(t, self.modes)
+        self.pointer_y += (332 + 65 * self.index - self.pointer_y) * 0.45
+        scene.coords("pointer", 33 + round(4 * math.sin(5 * t)), round(self.pointer_y))
+        for i in range(3):
+            progress = min(1, max(0, (age - i * 0.045) * 3.8))
+            x = 188 - round(32 * (1 - progress) ** 3)
+            scene.coords(f"face{i}", x, 333 + i * 65)
+            scene.coords(f"label{i}", x, 331 + i * 65)
+        scene.after(40, self.animate)
 
-    def rules_notice_disabled(self) -> bool:
+    def show_home(self):
+        self.menu(False)
+
+    def show_play_menu(self):
+        self.menu(True)
+
+    def enter_play_menu(self):
         try:
-            preferences = json.loads(self.preferences_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, TypeError):
-            return False
-        return preferences.get("hide_play_rules", False) is True
+            pref = json.loads(self.preferences_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pref = {}
+        if isinstance(pref, dict) and pref.get("hide_play_rules") is True:
+            self.show_play_menu()
+        else:
+            self.show_rules_notice(entering=True)
 
-    def show_rules_notice(self) -> None:
+    def show_rules_notice(self, entering=False):
         dialog = tk.Toplevel(self.root)
         dialog.title("游玩规则")
-        dialog.configure(bg=self.theme.background_color)
-        dialog.resizable(False, False)
         dialog.transient(self.root)
-        dialog.grab_set()
-
-        card = tk.Frame(
-            dialog,
-            bg=self.theme.panel_color,
-            highlightbackground=self.theme.secondary_color,
-            highlightthickness=2,
-            padx=30,
-            pady=24,
+        dialog.configure(bg=INK, padx=32, pady=26)
+        dialog.resizable(False, False)
+        header = tk.Frame(dialog, bg=INK)
+        header.pack(pady=(0, 12))
+        tk.Label(header, image=self.art.portraits[BLACK], bg=INK).pack(side="left")
+        tk.Label(header, text="游玩规则", font=(FONT, -24, "bold"), bg=INK, fg=GOLD).pack(
+            side="left", padx=18
         )
-        card.pack(padx=18, pady=18)
-        tk.Label(
-            card,
-            text="🐾  开始前看一眼",
-            font=("Microsoft YaHei UI", 18, "bold"),
-            fg=self.theme.text_color,
-            bg=self.theme.panel_color,
-        ).pack(pady=(0, 14))
+        tk.Label(header, image=self.art.portraits[WHITE], bg=INK).pack(side="left")
+        for rule in (
+            "随机执色，黑猫先落 1 子，白狗随后。",
+            "此后每手选 2 个交叉点，一起确认。",
+            "再次点击可取消选择，确认后不能悔棋。",
+            "横、竖或斜向连成至少 6 子获胜。",
+            "棋盘下满未分胜负则和棋，每方限时 10 分钟。",
+        ):
+            tk.Label(dialog, text=rule, font=(FONT, -16), fg=CREAM, bg=INK).pack(anchor="w", pady=5)
+        hide = tk.BooleanVar()
+        if entering:
+            tk.Checkbutton(
+                dialog,
+                text="以后不再显示",
+                variable=hide,
+                bg=INK,
+                fg=MINT,
+                activebackground=INK,
+                activeforeground=CREAM,
+                selectcolor=INK,
+                font=(FONT, -15),
+            ).pack(anchor="w", pady=8)
 
-        rules = (
-            "• 开局黑方先落 1 颗棋子。\n"
-            "• 此后双方轮流落 2 颗，两颗选完后一起确认。\n"
-            "• 横、竖或斜线连成 6 颗及以上即可获胜。\n"
-            "• 棋盘填满仍无人获胜时，本局为和棋。\n"
-            "• 棋钟归零会判负；确认后的棋子不能移动或撤回。"
-        )
-        tk.Label(
-            card,
-            text=rules,
-            justify="left",
-            anchor="w",
-            font=("Microsoft YaHei UI", 11),
-            fg=self.theme.text_color,
-            bg=self.theme.panel_color,
-            padx=8,
-            pady=4,
-        ).pack(fill="x")
-
-        hide_notice = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            card,
-            text="以后不再显示",
-            variable=hide_notice,
-            font=("Microsoft YaHei UI", 10),
-            fg=self.theme.text_color,
-            bg=self.theme.panel_color,
-            activebackground=self.theme.panel_color,
-            selectcolor=self.theme.background_color,
-        ).pack(anchor="w", pady=(14, 8))
-
-        def acknowledge() -> None:
-            if hide_notice.get():
+        def accept():
+            if hide.get():
                 try:
                     self.preferences_path.parent.mkdir(parents=True, exist_ok=True)
-                    self.preferences_path.write_text(
-                        json.dumps({"hide_play_rules": True}, ensure_ascii=False),
-                        encoding="utf-8",
-                    )
+                    self.preferences_path.write_text('{"hide_play_rules":true}', encoding="utf-8")
                 except OSError:
-                    messagebox.showwarning("设置未保存", "无法保存“不再显示”设置。")
+                    messagebox.showwarning("设置未保存", "无法保存偏好设置。", parent=dialog)
             dialog.destroy()
-            self.show_play_menu()
+            self.scene.focus_set()
+            if entering:
+                self.show_play_menu()
 
-        self.menu_button(card, "我知道了", acknowledge)
-        dialog.protocol("WM_DELETE_WINDOW", acknowledge)
+        button = Button(dialog, "我知道了", accept, self.art.buttons, primary=True)
+        button.pack(pady=(14, 0))
         dialog.update_idletasks()
-        x = self.root.winfo_x() + (self.root.winfo_width() - dialog.winfo_width()) // 2
-        y = self.root.winfo_y() + (self.root.winfo_height() - dialog.winfo_height()) // 2
+        x = self.root.winfo_rootx() + (WIDTH - dialog.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + (HEIGHT - dialog.winfo_reqheight()) // 2
         dialog.geometry(f"+{x}+{y}")
+        dialog.grab_set()
+        button.focus_set()
 
-    def show_play_menu(self) -> None:
-        frame = self.menu_frame("选择伙伴", "黑白阵营会在开局时随机决定")
-        self.menu_button(
-            frame,
-            "真人 vs 真人",
-            lambda: self.start_game(
-                HumanPlayer("玩家 A"), HumanPlayer("玩家 B"), "真人对战"
-            ),
-        )
-        self.menu_button(
-            frame,
-            "真人 vs 程序",
-            lambda: self.start_game(
-                HumanPlayer("玩家"), HeuristicPlayer("电脑程序"), "人机对战"
-            ),
-        )
-        self.menu_button(frame, "返回主菜单", self.show_main_menu)
-        self.show(frame)
+    def challenge(self):
+        self.start_game(HumanPlayer("玩家"), HeuristicPlayer("高级 AI"), "人机挑战")
 
-    def start_game(self, player_a, player_b, title: str) -> None:
+    def friends(self):
+        self.start_game(HumanPlayer("玩家 A"), HumanPlayer("玩家 B"), "双人同屏")
+
+    def start_game(self, player_a, player_b, title):
         game = Game(player_a, player_b, total_time=600)
-        view = GameView(
-            self.root,
-            game,
-            self.theme,
-            self.theme_dir,
-            title,
-            self.show_main_menu,
-        )
-        self.show(view)
+        self.show(GameView(self, game, title))
 
 
 class GameView(tk.Frame):
     CELL = 32
     MARGIN = 34
-    THINK_DELAY_MS = 280
 
-    def __init__(
-        self,
-        root: tk.Tk,
-        game: Game,
-        theme: Theme,
-        theme_dir: Path,
-        title: str,
-        on_exit,
-    ):
-        super().__init__(root, bg=theme.background_color)
-        self.game = game
-        self.theme = theme
-        self.theme_dir = theme_dir
-        self.on_exit = on_exit
-        self.images: dict[str, tk.PhotoImage] = {}
+    def __init__(self, app, game, title):
+        super().__init__(app.root, bg=app.theme.background_color, width=WIDTH, height=HEIGHT)
+        self.app, self.game, self.theme = app, game, app.theme
         self.selected: list[Position] = []
         self.running = True
         self.thinking = False
-        self.worker_results: queue.Queue = queue.Queue()
-        self.status_var = tk.StringVar()
-        self.black_var = tk.StringVar()
-        self.white_var = tk.StringVar()
-        self.last_var = tk.StringVar(value="对局已开始，黑白由系统随机决定")
-
-        self.build_layout(title)
-        self.load_images()
+        self.results = queue.Queue()
+        self.hover_position = None
+        self.canvas = tk.Canvas(self, width=644, height=644, bg=self["bg"], highlightthickness=0)
+        self.canvas.place(x=14, y=14)
+        self.canvas.bind("<Motion>", self.on_board_hover)
+        self.canvas.bind("<Leave>", self.clear_hover)
+        self.canvas.bind("<Button-1>", self.on_board_click)
+        self.surface()
+        self.panel = tk.Canvas(
+            self, width=320, height=644, bg=self.theme.panel_color, highlightthickness=0
+        )
+        self.panel.place(x=674, y=14)
+        panel = self.panel
+        panel.create_image(0, 0, image=app.art.banner, anchor="nw")
+        for dx, dy, color in ((-2, 0, INK), (2, 0, INK), (0, -2, INK), (0, 2, INK), (0, 0, CREAM)):
+            panel.create_text(
+                20 + dx, 37 + dy, text=title, font=(FONT, -25, "bold"), fill=color, anchor="w"
+            )
+        for color, y in ((BLACK, 124), (WHITE, 220)):
+            box(panel, 16, y - 43, 288, 86, self.theme.background_color, tags=f"card{color}")
+            panel.create_image(63, y, image=app.art.portraits[color], tags=f"avatar{color}")
+            panel.create_text(
+                117,
+                y - 18,
+                text=COLOR_NAMES[color] + "  /  " + game.players[color].name,
+                fill=self.theme.text_color,
+                font=(FONT, -16, "bold"),
+                anchor="w",
+            )
+            panel.create_text(
+                115,
+                y + 14,
+                fill=self.theme.text_color,
+                font=("Consolas", -33, "bold"),
+                anchor="w",
+                tags=f"clock{color}",
+            )
+        panel.create_image(282, 124, image=app.art.spark, tags="turn")
+        panel.create_text(
+            160, 305, font=(FONT, -21, "bold"), fill=self.theme.accent_color, tags="status"
+        )
+        panel.create_text(160, 343, font=(FONT, -16), fill=self.theme.text_color, tags="selection")
+        panel.create_text(160, 381, font=(FONT, -15), fill=self.theme.muted_text_color, tags="last")
+        self.confirm_button = Button(
+            panel, "确认落子", self.submit_human, app.art.buttons, primary=True
+        )
+        self.clear_button = Button(panel, "重新选择", self.clear_selection, app.art.small_buttons)
+        self.pause_button = Button(panel, "暂停", self.toggle, app.art.small_buttons)
+        for button, x, y in (
+            (self.confirm_button, 160, 445),
+            (self.clear_button, 89, 510),
+            (self.pause_button, 231, 510),
+            (Button(panel, "保存棋谱", self.save, app.art.small_buttons), 89, 567),
+            (Button(panel, "回主菜单", self.leave, app.art.small_buttons), 231, 567),
+        ):
+            panel.create_window(x, y, window=button)
+        panel.create_text(
+            160,
+            617,
+            text="首手一子    /    此后双子    /    六连胜",
+            fill=self.theme.muted_text_color,
+            font=(FONT, -14),
+        )
+        self.drop_offset = 0
+        self.last_drop = self.start = time.monotonic()
         self.draw()
         self.game.start_current_clock()
-        self.after(100, self.tick)
-        self.after(self.THINK_DELAY_MS, self.advance)
+        self.tick()
 
-    def build_layout(self, title: str) -> None:
-        width = self.MARGIN * 2 + self.CELL * (BOARD_SIZE - 1)
-        self.canvas = tk.Canvas(
-            self,
-            width=width,
-            height=width,
-            bg=self.theme.board_color,
-            highlightthickness=0,
-        )
-        self.canvas.grid(row=0, column=0, padx=14, pady=14)
-        self.canvas.bind("<Button-1>", self.on_board_click)
-
-        panel = tk.Frame(self, bg=self.theme.panel_color, width=250, height=width)
-        panel.grid(row=0, column=1, sticky="ns", padx=(0, 14), pady=14)
-        panel.grid_propagate(False)
-        tk.Label(
-            panel,
-            text=f"🐾  {title}",
-            font=("Microsoft YaHei UI", 19, "bold"),
-            fg=self.theme.text_color,
-            bg=self.theme.panel_color,
-        ).pack(pady=(24, 14))
-
-        self.black_card = self.player_card(panel, self.black_var, "#2f2a2c")
-        self.black_card.pack(fill="x", padx=16, pady=5)
-        self.status_label = tk.Label(
-            panel,
-            textvariable=self.status_var,
-            font=("Microsoft YaHei UI", 10, "bold"),
-            fg="white",
-            bg=self.theme.secondary_color,
-            wraplength=190,
-            justify="center",
-            padx=12,
-            pady=9,
-        )
-        self.status_label.pack(fill="x", padx=20, pady=7)
-        self.white_card = self.player_card(panel, self.white_var, "#eee9e5")
-        self.white_card.pack(fill="x", padx=16, pady=5)
-        tk.Label(
-            panel,
-            textvariable=self.last_var,
-            font=("Microsoft YaHei UI", 9),
-            fg=self.theme.muted_text_color,
-            bg=self.theme.panel_color,
-            wraplength=205,
-            justify="center",
-        ).pack(fill="x", padx=18, pady=(8, 4))
-
-        self.confirm_button = tk.Button(
-            panel,
-            text="确认本回合",
-            command=self.submit_human,
-            state="disabled",
-            width=18,
-            font=("Microsoft YaHei UI", 10, "bold"),
-            bg=self.theme.accent_color,
-            fg="white",
-            activebackground=self.theme.secondary_color,
-            activeforeground="white",
-            relief="flat",
-            bd=0,
-            pady=7,
-        )
-        self.confirm_button.pack(pady=(9, 5))
-        self.panel_button(panel, "清除选择", self.clear_selection)
-        self.panel_button(panel, "暂停 / 继续", self.toggle)
-        self.panel_button(panel, "保存棋谱", self.save)
-        self.panel_button(panel, "返回主菜单", self.leave)
-
-    def player_card(self, parent, variable: tk.StringVar, stone_color: str) -> tk.Frame:
-        card = tk.Frame(
-            parent,
-            bg=self.theme.background_color,
-            highlightthickness=2,
-            highlightbackground=self.theme.shadow_color,
-            padx=10,
-            pady=8,
-        )
-        stone = tk.Canvas(
-            card,
-            width=34,
-            height=34,
-            bg=self.theme.background_color,
-            highlightthickness=0,
-        )
-        stone.pack(side="left", padx=(0, 8))
-        stone.create_oval(3, 3, 31, 31, fill=stone_color, outline=self.theme.shadow_color)
-        tk.Label(
-            card,
-            textvariable=variable,
-            font=("Microsoft YaHei UI", 9, "bold"),
-            fg=self.theme.text_color,
-            bg=self.theme.background_color,
-            justify="left",
-        ).pack(side="left")
-        return card
-
-    def panel_button(self, parent, text: str, command) -> None:
-        tk.Button(
-            parent,
-            text=text,
-            command=command,
-            width=18,
-            font=("Microsoft YaHei UI", 9),
-            bg=self.theme.background_color,
-            fg=self.theme.text_color,
-            activebackground=self.theme.shadow_color,
-            relief="flat",
-            bd=0,
-            pady=4,
-        ).pack(pady=3)
-
-    def load_images(self) -> None:
-        image_names = {
-            "black": self.theme.black_image,
-            "white": self.theme.white_image,
-            "board": self.theme.board_image,
-        }
-        for name, filename in image_names.items():
-            if not filename:
-                continue
-            path = self.theme_dir / filename
-            if path.exists():
-                self.images[name] = tk.PhotoImage(file=str(path))
-
-    def point(self, row: int, col: int) -> tuple[int, int]:
+    def point(self, row, col):
         return self.MARGIN + col * self.CELL, self.MARGIN + row * self.CELL
 
-    def draw(self) -> None:
-        self.canvas.delete("all")
-        if "board" in self.images:
-            self.canvas.create_image(0, 0, image=self.images["board"], anchor="nw")
+    def surface(self):
+        c, t = self.canvas, self.theme
+        box(c, 0, 0, 644, 644, t.board_alt_color)
+        box(c, 4, 4, 636, 633, t.board_color)
+        if self.app.art.board:
+            c.create_image(0, 0, image=self.app.art.board, anchor="nw")
         else:
-            self.draw_grass_tiles()
-
-        self.draw_board_decorations()
-
-        start = self.MARGIN
-        end = self.MARGIN + self.CELL * (BOARD_SIZE - 1)
-        for index in range(BOARD_SIZE):
-            position = self.MARGIN + index * self.CELL
-            self.canvas.create_line(
-                start, position, end, position, fill=self.theme.line_color
-            )
-            self.canvas.create_line(
-                position, start, position, end, fill=self.theme.line_color
-            )
-            self.canvas.create_text(
-                position,
-                14,
-                text=chr(65 + index),
-                fill=self.theme.line_color,
-                font=("Arial", 8),
-            )
-            self.canvas.create_text(
-                14,
-                position,
-                text=str(index + 1),
-                fill=self.theme.line_color,
-                font=("Arial", 8),
-            )
-
-        star_points = (3, 9, 15)
-        for row in star_points:
-            for col in star_points:
+            c.create_line(9, 6, 635, 6, fill=t.grass_highlight_color, width=3)
+        for i in range(BOARD_SIZE):
+            p = self.point(i, i)[0]
+            c.create_line(34, p, 610, p, fill=t.line_color)
+            c.create_line(p, 34, p, 610, fill=t.line_color)
+            for x, y, name in ((p, 16, chr(65 + i)), (16, p, str(i + 1))):
+                c.create_text(x, y, text=name, font=("Consolas", -13, "bold"), fill="#643e39")
+        for row in (3, 9, 15):
+            for col in (3, 9, 15):
                 x, y = self.point(row, col)
-                self.canvas.create_oval(
-                    x - 3,
-                    y - 3,
-                    x + 3,
-                    y + 3,
-                    fill=self.theme.line_color,
-                    outline="",
-                )
+                c.create_rectangle(x - 3, y - 3, x + 3, y + 3, fill="#744039", outline="")
+        for x in (13, 630):
+            for y in (13, 627):
+                c.create_rectangle(x - 3, y - 3, x + 3, y + 3, fill=t.board_alt_color, outline="")
 
-        for row in range(BOARD_SIZE):
-            for col in range(BOARD_SIZE):
-                color = self.game.board.get(row, col)
-                if color != EMPTY:
-                    self.draw_stone(
-                        row, col, color, (row, col) in self.game.last_moves
-                    )
-
-        for row, col in self.selected:
-            self.draw_selected_stone(row, col)
-        self.update_labels()
-
-    def draw_grass_tiles(self) -> None:
-        for row in range(BOARD_SIZE - 1):
-            for col in range(BOARD_SIZE - 1):
-                x1, y1 = self.point(row, col)
-                x2, y2 = self.point(row + 1, col + 1)
-                color = (
-                    self.theme.board_color
-                    if (row + col) % 2 == 0
-                    else self.theme.board_alt_color
-                )
-                self.canvas.create_rectangle(x1, y1, x2, y2, fill=color, outline="")
-
-                center_x = (x1 + x2) / 2
-                center_y = (y1 + y2) / 2
-                direction = -1 if (row * 3 + col) % 2 else 1
-                self.canvas.create_line(
-                    center_x - 3,
-                    center_y + 5,
-                    center_x,
-                    center_y - 3,
-                    center_x + direction * 3,
-                    center_y + 2,
-                    fill=self.theme.grass_highlight_color,
-                    width=2,
-                    smooth=True,
-                )
-
-    def draw_board_decorations(self) -> None:
-        board_end = self.MARGIN + self.CELL * (BOARD_SIZE - 1)
-        decoration_color = "#85b66c"
-        draw_paw(self.canvas, 16, 17, decoration_color, 0.45)
-        draw_paw(self.canvas, board_end + 18, 17, decoration_color, 0.45)
-        draw_paw(self.canvas, 16, board_end + 18, decoration_color, 0.45)
-        draw_paw(
-            self.canvas,
-            board_end + 18,
-            board_end + 18,
-            decoration_color,
-            0.45,
-        )
-
-    def draw_selected_stone(self, row: int, col: int) -> None:
-        x, y = self.point(row, col)
-        image_name = "black" if self.game.current_color == BLACK else "white"
-        if image_name in self.images:
-            self.canvas.create_oval(
-                x - 17,
-                y - 17,
-                x + 17,
-                y + 17,
-                fill="#dff4ff",
-                outline="#65aef2",
-                width=3,
-            )
-            self.canvas.create_image(x, y, image=self.images[image_name])
-            return
-        self.draw_animal_stone(row, col, self.game.current_color, selected=True)
-
-    def draw_stone(self, row: int, col: int, color: int, last: bool) -> None:
-        x, y = self.point(row, col)
-        image_name = "black" if color == BLACK else "white"
-        if image_name in self.images:
-            self.canvas.create_image(x, y, image=self.images[image_name])
-        else:
-            self.draw_animal_stone(row, col, color)
-        if last:
-            self.canvas.create_oval(
-                x + 6,
-                y + 6,
-                x + 12,
-                y + 12,
-                fill=self.theme.accent_color,
-                outline="white",
-            )
-
-    def draw_animal_stone(
-        self, row: int, col: int, color: int, selected: bool = False
-    ) -> None:
-        if color == BLACK:
-            self.draw_cat_head(row, col, selected)
-        else:
-            self.draw_dog_head(row, col, selected)
-
-    def draw_cat_head(self, row: int, col: int, selected: bool) -> None:
-        x, y = self.point(row, col)
-        outline = self.theme.success_color if selected else "#40383b"
-        outline_width = 3 if selected else 2
-        self.canvas.create_oval(
-            x - 14,
-            y - 14,
-            x + 14,
-            y + 14,
-            fill="#2b2729",
-            outline=outline,
-            width=outline_width,
-        )
-        self.canvas.create_polygon(
-            x - 11,
-            y - 7,
-            x - 10,
-            y - 14,
-            x - 5,
-            y - 11,
-            x,
-            y - 12,
-            x + 5,
-            y - 11,
-            x + 10,
-            y - 14,
-            x + 11,
-            y - 7,
-            fill=self.theme.black_color,
-            outline="",
-            smooth=True,
-            splinesteps=24,
-        )
-        self.canvas.create_oval(
-            x - 12,
-            y - 11,
-            x + 12,
-            y + 12,
-            fill=self.theme.black_color,
-            outline="",
-        )
-        eye_color = "#f7d778"
-        self.canvas.create_oval(x - 7, y - 5, x - 3, y - 1, fill=eye_color, outline="")
-        self.canvas.create_oval(x + 3, y - 5, x + 7, y - 1, fill=eye_color, outline="")
-        self.canvas.create_oval(x - 3, y, x + 3, y + 5, fill="#ead8cd", outline="")
-        self.canvas.create_oval(x - 1.5, y + 1, x + 1.5, y + 3.5, fill="#e99aa8", outline="")
-        self.canvas.create_arc(x - 5, y + 2, x, y + 8, start=210, extent=100, style="arc", outline="#ead8cd", width=1)
-        self.canvas.create_arc(x, y + 2, x + 5, y + 8, start=230, extent=100, style="arc", outline="#ead8cd", width=1)
-
-    def draw_dog_head(self, row: int, col: int, selected: bool) -> None:
-        x, y = self.point(row, col)
-        outline = self.theme.success_color if selected else "#bdaea4"
-        outline_width = 3 if selected else 2
-        ear_color = "#cfa17c"
-        self.canvas.create_oval(
-            x - 15, y - 10, x - 5, y + 10, fill=ear_color, outline=outline, width=2
-        )
-        self.canvas.create_oval(
-            x + 5, y - 10, x + 15, y + 10, fill=ear_color, outline=outline, width=2
-        )
-        self.canvas.create_oval(
-            x - 13,
-            y - 14,
-            x + 13,
-            y + 14,
-            fill=self.theme.white_color,
-            outline=outline,
-            width=outline_width,
-        )
-        self.canvas.create_oval(x - 7, y - 5, x - 3, y - 1, fill="#51464a", outline="")
-        self.canvas.create_oval(x + 3, y - 5, x + 7, y - 1, fill="#51464a", outline="")
-        self.canvas.create_oval(x - 6, y - 1, x + 6, y + 9, fill="#ead8cd", outline="")
-        self.canvas.create_oval(x - 3, y + 1, x + 3, y + 6, fill="#51464a", outline="")
-        self.canvas.create_arc(x - 5, y + 4, x, y + 10, start=205, extent=105, style="arc", outline="#8d6f62", width=1)
-        self.canvas.create_arc(x, y + 4, x + 5, y + 10, start=230, extent=105, style="arc", outline="#8d6f62", width=1)
-
-    def is_human_turn(self) -> bool:
-        return isinstance(self.game.players[self.game.current_color], HumanPlayer)
-
-    def on_board_click(self, event: tk.Event) -> None:
-        if (
-            not self.running
-            or self.game.status != GameStatus.RUNNING
-            or not self.is_human_turn()
-        ):
-            return
-
-        position = (
-            round((event.y - self.MARGIN) / self.CELL),
-            round((event.x - self.MARGIN) / self.CELL),
-        )
-        if not self.game.board.is_empty(*position):
-            return
-        if position in self.selected:
-            self.selected.remove(position)
-        elif len(self.selected) < self.game.expected_stones:
-            self.selected.append(position)
-
-        ready = len(self.selected) == self.game.expected_stones
-        self.confirm_button.configure(state="normal" if ready else "disabled")
-        self.draw()
-
-    def submit_human(self) -> None:
-        if len(self.selected) != self.game.expected_stones:
-            return
-        player = self.game.players[self.game.current_color]
-        moves = self.selected[:]
-        self.selected.clear()
-        try:
-            self.game.submit_turn(moves)
-            positions = "、".join(format_position(position) for position in moves)
-            self.last_var.set(f"{player.name}：{positions}")
-        except (ValueError, TimeoutError) as error:
-            self.last_var.set(str(error))
-
-        self.confirm_button.configure(state="disabled")
-        self.draw()
-        if self.game.status != GameStatus.RUNNING:
-            self.finish()
-            return
-        self.game.start_current_clock()
-        self.after(self.THINK_DELAY_MS, self.advance)
-
-    def clear_selection(self) -> None:
-        self.selected.clear()
-        self.confirm_button.configure(state="disabled")
-        self.draw()
-
-    def advance(self) -> None:
-        if (
-            not self.running
-            or self.game.status != GameStatus.RUNNING
-            or self.is_human_turn()
-            or self.thinking
-        ):
-            return
-
-        self.thinking = True
-        player = self.game.players[self.game.current_color]
-        board = self.game.board.copy()
-        stone_count = self.game.expected_stones
-
-        def calculate_move() -> None:
-            try:
-                moves = player.choose_turn(board, stone_count)
-                self.worker_results.put(("ok", player, moves))
-            except Exception as error:
-                # A player implementation is an execution boundary. Its failure
-                # ends that player's turn instead of taking down the Tk event loop.
-                self.worker_results.put(("error", player, error))
-
-        threading.Thread(target=calculate_move, daemon=True).start()
-        self.after(50, self.poll_worker)
-
-    def poll_worker(self) -> None:
-        try:
-            kind, player, value = self.worker_results.get_nowait()
-        except queue.Empty:
-            if self.game.check_timeout():
-                self.finish()
-            elif self.thinking:
-                self.after(50, self.poll_worker)
-            return
-
-        self.thinking = False
-        if kind == "error":
-            self.last_var.set(f"程序错误：{value}")
-            self.game.clocks[self.game.current_color].remaining_seconds = 0
-            self.game.check_timeout()
-        else:
-            try:
-                self.game.submit_turn(value)
-                positions = "、".join(format_position(position) for position in value)
-                self.last_var.set(f"{player.name}：{positions}")
-            except (ValueError, TimeoutError) as error:
-                self.last_var.set(f"提交失败：{error}")
-
-        self.draw()
-        if self.game.status != GameStatus.RUNNING:
-            self.finish()
-            return
-        self.game.start_current_clock()
-        self.after(self.THINK_DELAY_MS, self.advance)
-
-    def tick(self) -> None:
-        if (
+    def can_play(self):
+        return (
             self.running
             and self.game.status == GameStatus.RUNNING
-            and self.game.check_timeout()
-        ):
-            self.finish()
-        self.update_labels()
-        self.after(100, self.tick)
-
-    def update_labels(self) -> None:
-        black_time = self.game.clocks[BLACK].remaining()
-        white_time = self.game.clocks[WHITE].remaining()
-        self.black_var.set(
-            f"● 黑方：{self.game.players[BLACK].name}\n剩余 {black_time:.1f} 秒"
-        )
-        self.white_var.set(
-            f"○ 白方：{self.game.players[WHITE].name}\n剩余 {white_time:.1f} 秒"
+            and isinstance(self.game.players[self.game.current_color], HumanPlayer)
         )
 
-        active_color = self.theme.accent_color
-        inactive_color = self.theme.shadow_color
-        self.black_card.configure(
-            highlightbackground=(
-                active_color if self.game.current_color == BLACK else inactive_color
-            )
-        )
-        self.white_card.configure(
-            highlightbackground=(
-                active_color if self.game.current_color == WHITE else inactive_color
-            )
-        )
+    def draw(self):
+        g, c = self.game, self.canvas
+        c.delete("stone")
+        for r, row in enumerate(g.board.grid):
+            for col, color in enumerate(row):
+                if color != EMPTY:
+                    self.stone((r, col), color, last=(r, col) in g.last_moves)
+        for pos in self.selected:
+            self.stone(pos, g.current_color, selected=True)
+        if self.drop_offset:
+            self.canvas.move("drop", 0, self.drop_offset)
+        self.refresh_panel()
 
-        if self.game.status == GameStatus.RUNNING:
-            self.status_label.configure(bg=self.theme.secondary_color)
-            self.status_var.set(
-                f"第 {self.game.turn_number} 回合\n"
-                f"轮到：{COLOR_NAMES[self.game.current_color]}\n"
-                f"本回合：{self.game.expected_stones} 子"
-            )
-        elif self.game.status == GameStatus.DRAW:
-            self.status_label.configure(bg=self.theme.muted_text_color)
-            self.status_var.set("对局结束：和棋")
+    def stone(self, pos, color, selected=False, last=False):
+        x, y = self.point(*pos)
+        c = self.canvas
+        if selected:
+            ring = c.create_image(x, y, image=self.app.art.selection, tags="stone")
+            # 光圈略宽于一格，始终放在相邻角色下方。
+            c.tag_lower(ring, "stone")
+        tags = ("stone", "drop") if last else ("stone",)
+        if color in self.app.art.pieces:
+            c.create_image(x, y, image=self.app.art.pieces[color], tags=tags)
         else:
-            self.status_label.configure(bg=self.theme.success_color)
-            reason = (
-                "超时" if self.game.status == GameStatus.TIMEOUT else "六子连线"
+            c.create_oval(
+                x - 13,
+                y - 13,
+                x + 13,
+                y + 13,
+                outline="#633534",
+                fill=self.theme.black_color if color == BLACK else self.theme.white_color,
+                tags=tags,
             )
-            self.status_var.set(
-                f"对局结束\n{COLOR_NAMES[self.game.winner]}获胜（{reason}）"
+        if last and self.game.status == GameStatus.RUNNING:
+            c.create_rectangle(
+                x + 9, y + 9, x + 15, y + 15, fill="#f03d37", outline=CREAM, tags=tags
             )
 
-    def finish(self) -> None:
-        if not self.running:
-            return
-        self.running = False
-        self.draw()
-        path = save_game(self.game)
-        messagebox.showinfo(
-            "对局结束", f"{self.status_var.get()}\n棋谱已保存：{path}"
+    def refresh_panel(self):
+        g, p, t = self.game, self.panel, self.theme
+        active = g.status == GameStatus.RUNNING
+        count = g.expected_stones if active else 0
+        for color in (BLACK, WHITE):
+            p.itemconfigure(
+                f"card{color}",
+                fill=t.shadow_color if g.current_color == color else t.background_color,
+            )
+        status = f"第 {g.turn_number} 手   ·   {COLOR_NAMES[g.current_color]}行棋"
+        positions = "   ".join(map(format_position, self.selected))
+        hint = (
+            f"已选 {len(self.selected)} / {count}    {positions}"
+            if positions
+            else f"请选择 {count} 个落点"
+        )
+        if not active:
+            status = "和棋" if not g.winner else COLOR_NAMES[g.winner] + "获胜"
+            hint = {GameStatus.DRAW: "棋盘已满", GameStatus.TIMEOUT: "对方超时"}.get(
+                g.status, "六子连珠"
+            )
+        elif not self.running:
+            status, hint = "已暂停", "继续后恢复计时"
+        elif not self.can_play():
+            hint = "电脑思考中"
+        p.itemconfigure("status", text=status)
+        p.itemconfigure("selection", text=hint)
+        p.itemconfigure(
+            "last",
+            text=(
+                "上一手   " + "   ".join(map(format_position, g.last_moves))
+                if g.last_moves
+                else "黑方先行"
+            ),
+        )
+        self.confirm_button.set_state(self.can_play() and len(self.selected) == count)
+        self.clear_button.set_state(self.can_play() and bool(self.selected))
+        self.pause_button.set_state(active, "暂停" if self.running or not active else "继续")
+
+    def locate(self, event):
+        return round((event.y - self.MARGIN) / self.CELL), round(
+            (event.x - self.MARGIN) / self.CELL
         )
 
-    def toggle(self) -> None:
+    def clear_hover(self, event=None):
+        self.canvas.delete("hover")
+        self.hover_position = None
+
+    def on_board_hover(self, event):
+        pos = self.locate(event)
+        if pos == self.hover_position:
+            return
+        self.clear_hover()
+        if (
+            self.can_play()
+            and self.game.board.is_empty(*pos)
+            and pos not in self.selected
+            and len(self.selected) < self.game.expected_stones
+        ):
+            self.hover_position = pos
+            x, y = self.point(*pos)
+            for a in (-1, 1):
+                for b in (-1, 1):
+                    self.canvas.create_line(
+                        x + 6 * a,
+                        y + 13 * b,
+                        x + 13 * a,
+                        y + 13 * b,
+                        x + 13 * a,
+                        y + 6 * b,
+                        fill="#924137",
+                        width=3,
+                        tags="hover",
+                    )
+
+    def on_board_click(self, event):
+        pos = self.locate(event)
+        if not self.can_play() or not self.game.board.is_empty(*pos):
+            return
+        self.clear_hover()
+        if pos in self.selected:
+            self.selected.remove(pos)
+        elif len(self.selected) < self.game.expected_stones:
+            self.selected.append(pos)
+            self.pulse(pos)
+        self.draw()
+
+    def pulse(self, pos):
+        """选中时四角短暂向外展开，动画与棋盘逻辑互不阻塞。"""
+        x, y = self.point(*pos)
+        tag = f"pulse{pos[0]}_{pos[1]}"
+
+        def step(frame):
+            self.canvas.delete(tag)
+            if frame == 6 or pos not in self.selected:
+                return
+            d = 12 + frame * 2
+            for a in (-1, 1):
+                for b in (-1, 1):
+                    self.canvas.create_rectangle(
+                        x + a * d - 1,
+                        y + b * d - 1,
+                        x + a * d + 2,
+                        y + b * d + 2,
+                        fill=CREAM,
+                        outline="",
+                        tags=tag,
+                    )
+            self.after(32, step, frame + 1)
+
+        step(0)
+
+    def clear_selection(self):
+        self.selected.clear()
+        self.draw()
+
+    def submit_human(self):
+        if self.can_play() and len(self.selected) == self.game.expected_stones:
+            self.commit(self.selected[:])
+
+    def commit(self, moves, *, animate_drop=False):
+        try:
+            self.game.submit_turn(moves)
+        except TimeoutError:
+            self.finish()
+            return
+        except ValueError as err:
+            self.toggle()
+            messagebox.showerror("落子失败", str(err), parent=self)
+            return
+        self.selected.clear()
+        self.clear_hover()
+        self.last_drop = time.monotonic()
+        # 玩家选点时棋子已经就位，确认时只撤下光圈。仅电脑新落的棋子从上方入场。
+        self.drop_offset = -12 if animate_drop else 0
+        self.draw()
+        if self.game.status != GameStatus.RUNNING:
+            self.finish()
+        else:
+            self.game.start_current_clock()
+
+    def advance(self):
+        g = self.game
+        player = g.players[g.current_color]
+        board, count = g.board.copy(), g.expected_stones
+        budget = max(0.005, min(1.25, g.clocks[g.current_color].remaining() / 20))
+        results = self.results
+        self.thinking = True
+
+        def calculate():
+            # 线程只接触棋盘副本，Tk 主线程负责检查棋钟、暂停和提交。
+            try:
+                if isinstance(player, HeuristicPlayer):
+                    moves = player.choose_turn(board, count, seconds=budget)
+                else:
+                    moves = player.choose_turn(board, count)
+                results.put(moves)
+            except Exception as err:
+                results.put(err)
+
+        threading.Thread(target=calculate, daemon=True).start()
+
+    def tick(self):
+        g, p = self.game, self.panel
+        elapsed = time.monotonic() - self.start
+        age = time.monotonic() - self.last_drop
+        if self.running and g.check_timeout():
+            self.finish()
+        if self.running and not self.can_play():
+            if not self.thinking:
+                self.advance()
+            elif not self.results.empty() and (
+                age > 0.32 or g.clocks[g.current_color].remaining() < 1
+            ):
+                value = self.results.get_nowait()
+                self.thinking = False
+                if isinstance(value, Exception):
+                    self.toggle()
+                    messagebox.showerror("计算中断", str(value), parent=self)
+                else:
+                    self.commit(value, animate_drop=True)
+                    age = 0
+            elif self.thinking:
+                p.itemconfigure("selection", text="电脑思考中" + "·" * (int(elapsed * 4) % 4))
+
+        # 换手标记滑动、棋子落下和角色起伏都由同一帧循环驱动。
+        if self.drop_offset:
+            offset = -round(12 * max(0, 1 - age / 0.19) ** 2)
+            self.canvas.move("drop", 0, offset - self.drop_offset)
+            self.drop_offset = offset
+        progress = 1 - max(0, 1 - age / 0.28) ** 3 if self.running and g.turn_number > 1 else 1
+        y = 124 + 96 * (progress if g.current_color == WHITE else 1 - progress)
+        p.coords("turn", 282, round(y))
+        for color in (BLACK, WHITE):
+            left = math.ceil(g.clocks[color].remaining())
+            p.itemconfigure(
+                f"clock{color}",
+                text=f"{left//60:02d}:{left%60:02d}",
+                fill="#ff957d" if left <= 30 else self.theme.text_color,
+            )
+            active = self.running and g.current_color == color
+            lift = round(1.5 * (1 + math.sin(elapsed * 3))) if active else 0
+            p.coords(f"avatar{color}", 63, (124 if color == BLACK else 220) - lift)
+        if g.status == GameStatus.RUNNING or age < 0.35:
+            self.after(40, self.tick)
+
+    def toggle(self):
         if self.game.status != GameStatus.RUNNING:
             return
+        self.running = not self.running
         if self.running:
+            self.game.start_current_clock()
+        else:
             self.game.clocks[self.game.current_color].stop()
-            self.running = False
-            self.last_var.set("对局已暂停")
+            self.clear_hover()
+        self.refresh_panel()
+
+    def finish(self):
+        self.running = False
+        self.selected.clear()
+        self.clear_hover()
+        self.drop_offset = 0
+        self.draw()
+        if self.game.status in (GameStatus.BLACK_WIN, GameStatus.WHITE_WIN):
+            self.highlight_win()
+        self.save(automatic=True)
+
+    def highlight_win(self):
+        """从最后两个落点沿四条轴找完整连线，逐点亮起，长连也完整展示。"""
+        board = self.game.board
+        for r, c in self.game.last_moves:
+            for dr, dc in DIRECTIONS:
+                run = [(r, c)]
+                for sign in (-1, 1):
+                    i, j = r + dr * sign, c + dc * sign
+                    while Board.inside(i, j) and board.get(i, j) == self.game.winner:
+                        if sign < 0:
+                            run.insert(0, (i, j))
+                        else:
+                            run.append((i, j))
+                        i, j = i + dr * sign, j + dc * sign
+                if len(run) >= WIN_LENGTH:
+                    for k, pos in enumerate(run):
+                        x, y = self.point(*pos)
+                        self.after(95 * k, self.light_stone, x, y)
+                    return
+
+    def light_stone(self, x, y):
+        # 将胜利底色插在网格和棋子之间，保留完整的猫耳和狗脸。
+        tile = self.canvas.create_image(x, y, image=self.app.art.victory)
+        self.canvas.tag_lower(tile, "stone")
+
+    def save(self, automatic=False):
+        try:
+            path = save_game(self.game)
+        except OSError as error:
+            messagebox.showerror("棋谱未保存", str(error), parent=self)
             return
-        self.running = True
-        self.game.start_current_clock()
-        self.last_var.set("对局继续")
-        self.after(self.THINK_DELAY_MS, self.advance)
+        if automatic:
+            self.panel.itemconfigure("last", text="棋谱已自动保存")
+        else:
+            messagebox.showinfo("棋谱已保存", str(path), parent=self)
 
-    def save(self) -> None:
-        messagebox.showinfo("保存成功", str(save_game(self.game)))
-
-    def leave(self) -> None:
+    def leave(self):
         self.running = False
         self.game.clocks[self.game.current_color].stop()
-        self.on_exit()
+        self.app.show_main_menu()

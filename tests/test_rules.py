@@ -1,6 +1,7 @@
 import unittest
 
 from six_stones.board import Board, parse_position
+from six_stones.bot import respond
 from six_stones.clock import ChessClock
 from six_stones.constants import BLACK, EMPTY, WHITE, opponent
 from six_stones.rules import commit_turn, has_won, validate_turn
@@ -63,12 +64,50 @@ class RulesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             HumanPlayer("   ")
 
+    def test_pair_completes_split_six_before_defending(self):
+        board = commit_turn(Board(), [(9, i) for i in (0, 2, 3, 5)], WHITE)
+        board = commit_turn(board, [(i, 11) for i in range(5)], BLACK)
+        player = HeuristicPlayer("电脑")
+        player.color = WHITE
+        self.assertEqual(set(player.choose_turn(board, 2)), {(9, 1), (9, 4)})
+        self.assertTrue(board.is_empty(9, 1))
+
+    def test_cross_defence_uses_one_stone_for_two_lines(self):
+        stones = [(4, i) for i in range(5)] + [(i, 5) for i in (0, 1, 2, 3, 5)]
+        board = commit_turn(Board(), stones + [(18, i) for i in range(5)], BLACK)
+        player = HeuristicPlayer("电脑")
+        player.color = WHITE
+        self.assertEqual(set(player.choose_turn(board, 2)), {(4, 5), (18, 5)})
+
+    def test_two_broken_lines_are_both_blocked(self):
+        board = commit_turn(Board(), [(r, c) for r in (0, 18) for c in (0, 2, 3, 5)], WHITE)
+        player = HeuristicPlayer("电脑")
+        player.color = BLACK
+        moves = player.choose_turn(board, 2, seconds=0.1)
+        for row in (0, 18):
+            self.assertTrue(set(moves) & {(row, 1), (row, 4)})
+        validate_turn(board, moves, 2)
+
+    def test_bot_rejects_bad_history_and_returns_whole_turn(self):
+        self.assertEqual(respond({"turns": []}), {"moves": ["J10"]})
+        with self.assertRaises(ValueError):
+            respond({"turns": [["J10"], ["K10", "J10"]]})
+        reply = respond({"turns": [["J10"]], "time_ms": 30})
+        moves = [parse_position(p) for p in reply["moves"]]
+        validate_turn(commit_turn(Board(), [(9, 9)], BLACK), moves, 2)
+
+    def test_diagonal_win_on_far_edge(self):
+        board = commit_turn(Board(), [(i, 18 - i) for i in (13, 14, 16, 18)], BLACK)
+        player = HeuristicPlayer("电脑")
+        player.color = BLACK
+        self.assertEqual(set(player.choose_turn(board, 2)), {(15, 3), (17, 1)})
+
     def test_automatic_match_finishes(self):
         game = Game(HeuristicPlayer("A"), HeuristicPlayer("B"), total_time=30)
         while game.status == GameStatus.RUNNING:
             game.start_current_clock()
             player = game.players[game.current_color]
-            moves = player.choose_turn(game.board.copy(), game.expected_stones)
+            moves = player.choose_turn(game.board.copy(), game.expected_stones, seconds=0.05)
             game.submit_turn(moves)
         self.assertIn(game.status, {GameStatus.BLACK_WIN, GameStatus.WHITE_WIN, GameStatus.DRAW})
         self.assertGreater(len(game.records), 0)

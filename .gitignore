@@ -1,6 +1,8 @@
 __pycache__/
 *.py[cod]
 .python_lib/
+/build/
+/dist/
 logs/
 tmp_*.png
 galaxy_ui_reference/

@@ -1,40 +1,38 @@
-# 六子棋（Connect6）游玩程序
+# 六子棋 · 湖畔棋社
 
-这是一个使用 Python 标准库实现的 19×19 六子棋对弈程序，带图形界面。主菜单进入"游玩模式"，支持**真人与真人**、**真人与程序**两种本地对战方式。
+在 19 路棋盘上，用两颗棋子安排一次攻防。与好友同屏切磋，或挑战电脑棋手，先将六颗同色棋子连成一线。
 
-## 运行
+**[下载 Windows 64 位版](https://github.com/xiaoxiaoheyu/game/releases/latest/download/SixStones-Windows-x64.exe)**　·　[查看版本说明](https://github.com/xiaoxiaoheyu/game/releases/latest)　·　[反馈问题](https://github.com/xiaoxiaoheyu/game/issues)
 
-```powershell
-python main.py
-```
+![黄昏湖畔，黑猫与白狗在木栈道上对弈](output/ui/violet-menu.png)
 
-可选参数：
+## 两种对弈方式
 
-```powershell
-python main.py --theme themes/default/theme.json
-```
+| 模式 | 对局体验 |
+| --- | --- |
+| 人机挑战 | 与高级 AI 对弈。电脑会识别多条连线威胁，并计算两颗棋子的攻防配合。 |
+| 双人同屏 | 两位玩家在同一台电脑上轮流落子，独立棋钟分别记录双方用时。 |
 
-## 游玩模式
+黑猫执黑，白狗执白。湖畔从黄昏过渡到星夜，进入对局后，棋盘以青色光圈标识待确认的落点，以金色光圈标识获胜连线。
 
-启动后点击"开始游玩"，选择对战方式：
+![双人对局中的棋盘、选点光圈与双方棋钟](output/ui/violet-game.png)
 
-- **真人 vs 真人**：两位玩家在同一台机器上轮流落子。
-- **真人 vs 程序**：一位玩家与内置电脑程序对弈，程序自动计算并落子。
+## 开始游玩
 
-开局时系统随机分配黑白；对局完成或暂停时可将棋谱保存到 `logs` 目录。
+下载并双击 `SixStones-Windows-x64.exe`。游戏内置默认主题，支持离线游玩，无需安装 Python 或注册账号。
 
-## 游戏规则
+1. 选择「开始游玩」，阅读规则后选择对战模式。系统随机分配黑白双方，每方限时 10 分钟。
+2. 点击棋盘交叉点选择落点。黑方首手落一子，此后双方每手各落两子。再次点击可取消选点。
+3. 选齐后点击「确认落子」，整手同时生效，确认后不可更改。
 
-棋盘采用 19×19 规格，坐标用列字母 A–S 和行数字 1–19 表示。黑方首回合落一子，此后黑白双方轮流每回合各落两子。横、竖或两条斜线连续六子及以上即获胜（长连有效）；棋盘填满且无人获胜时判和棋。规则详情见 `output/pdf/six_stones_rules.pdf`。
+横向、纵向或斜向连成六子及以上即可获胜，无禁手。超时判负，棋盘填满仍未分出胜负则为和局。
 
-## 更换皮肤
+## 棋谱与个性化
 
-复制 `themes/default`，修改 `theme.json`。默认棋子为黑猫头和白狗头；也可以为 `black_image`、`white_image` 和 `board_image` 指定 PNG 文件覆盖默认绘制。棋子图片建议使用透明背景正方形 PNG。
+对局结束时自动保存 JSON 棋谱，也可在对局中点击「保存棋谱」。在 Windows 文件资源管理器地址栏输入 `%USERPROFILE%\.six_stones\logs` 即可查看发布版棋谱。
 
-## 界面设计来源
+游戏支持替换棋子、棋盘和界面素材。详见[主题定制指南](themes/README.md)。
 
-主菜单的渐变按钮、软阴影卡片和轻量互动效果参考了 MIT 许可的 [Uiverse Galaxy](https://github.com/uiverse-io/galaxy)，并针对 Tkinter 与棋盘游戏场景重新实现。
+## 开发者资源
 
-## 自定义棋手
-
-继承 `six_stones.players.Player` 并实现 `choose_turn(board, stone_count)`，即可替换内置电脑程序。该方法一次返回本回合全部坐标，由游戏统一验证和提交。
+[源码运行、Windows 构建与棋手接口](docs/development.md)　·　[历史版本](https://github.com/xiaoxiaoheyu/game/releases)
